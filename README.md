@@ -1,20 +1,31 @@
 # tgdl
 
-> Telegram 收件箱自动下载器 —— 单文件 Rust 可执行，专给有 root 的 ARM 设备（Android / Linux ARM）
+> 基于 MTProto 协议的媒体自动下载器 —— 单个 Rust 可执行文件（aarch64 静态链接）
 
-轮询你指定的聊天（**收藏夹**、**频道**、群组），把新出现的媒体文件自动下载到本地。
+轮询你指定的会话（自己账号的对话、群组、频道），把新出现的媒体文件自动下载到本地。
 
-- 单二进制，**静态链接 musl，无运行时依赖**（`aarch64-unknown-linux-musl`，约 2.8MB）
-- **断点续传**：断点 = 磁盘上文件的真实大小，永远 append；断网/断电/重启后接着下
-- 失败自动重试（指数退避 2s → 120s，无限重试）
-- 水位线（per-chat last message id）防止把历史消息全下回来
-- 配置一个 `config.json` 就够，也可当 systemd 服务 / KernelSU·Magisk 开机自启
-- 支持 SOCKS5 代理（`socks5://host:port`）
-
-> 仅用于**你自己的账号、你自己的会话**里你本来就能看到的内容。下载别人群的受限内容、
-> 或用来做批量搬运/爬取，请自行确认遵守 Telegram ToS 与当地法律。
+> ## ⚠️ 免责声明 / Disclaimer
+>
+> 本项目**仅用于学习与研究**（MTProto 协议、Rust 异步网络编程、断点续传实现）。
+>
+> - 只能用于**你自己的账号**、以及**你自己有权访问**的内容；
+> - 不得用于批量爬取、搬运、盗链、传播违法或侵权内容；
+> - 本项目**不包含**任何绕过网络限制的服务器、节点或服务（`proxy` 字段只是标准的
+>   SOCKS5 客户端支持，默认关闭）；
+> - **请遵守你所在地的法律法规。若你所在的国家/地区不允许访问或使用相关的通讯服务，
+>   请不要下载、不要安装、不要使用本项目**；
+> - 一切使用行为及后果由使用者自行承担，作者不承担任何责任。
 
 ---
+
+## 特性
+
+- 单二进制，**静态链接 musl，无运行时依赖**（`aarch64-unknown-linux-musl`，约 2.8MB）
+- **断点续传**：断点 = 磁盘上文件的真实大小，永远 append；断网 / 断电 / 重启后接着下
+- 失败自动重试（指数退避 2s → 120s，无限重试）
+- 水位线（per-chat last message id）防止把历史消息全下回来
+- 配置一个 `config.json` 就够，也可当 systemd 服务 / Android `service.d` 脚本开机自启
+- 可选 SOCKS5 出站代理（`proxy` 字段，默认 `null`）
 
 ## 用法
 
@@ -42,7 +53,7 @@ tgdl import <dc> <hex> # 把一对 (dc_id, 256 字节 auth_key) 写进 session �
 }
 ```
 
-`api_id` / `api_hash` 的默认值 4 / `014b…`是 Telegram 官方 Android 客户端开源代码里公开的那对
+`api_id` / `api_hash` 的默认值 4 / `014b…` 是 Telegram 官方 Android 客户端开源代码里公开的那对
 （`BuildVars.java`）；如果 Telegram 报 `API_ID_PUBLISHED_FLOOD`，请换成你自己在 my.telegram.org 申请的。
 
 ### 部署 A · Linux ARM（Armbian / Ubuntu / Debian）
@@ -53,14 +64,14 @@ cd /root/tgdl-dist && sh install.sh     # 装到 /opt/tgdl，注册并启动 tgd
 systemctl status tgdl; tail -f /opt/tgdl/tgdl.log
 ```
 
-### 部署 B · Android（root / KernelSU / Magisk）
+### 部署 B · Android
 
 ```sh
 adb push tgdl-aarch64-musl /data/local/tmp/tgdl/tgdl
 adb push config.json       /data/local/tmp/tgdl/config.json   # 路径改成 /data/local/tmp/tgdl/...
 adb shell 'cd /data/local/tmp/tgdl && chmod 755 tgdl && ./tgdl whoami'
 adb shell 'cd /data/local/tmp/tgdl && nohup ./tgdl run >> tgdl.log 2>&1 &'
-# 开机自启：
+# 开机自启（KernelSU / Magisk 的 service.d）：
 adb push deploy/tgdl-android-service-d.sh /data/adb/service.d/tgdl.sh
 adb shell 'chmod 755 /data/adb/service.d/tgdl.sh'
 ```
@@ -98,9 +109,10 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 - `session.json` 里的 auth_key **等同登录权**，别提交到仓库 / 别外传。本项目 `.gitignore` 已忽略
   `session*.json`、`config.json`、`tgdl_state.json` 等。
-- 同一个 auth_key 同时被另一台客户端（比如你手机上的 Telegram 客户端）使用的话，
-  对方退出登录有可能让这份 session 一起失效。
-- 纯轮询，不订阅 Telegram 推送；单一账号。
+- **一个 auth_key 只能在一个 IP 上用**：同一个 key 被两个 IP 同时连接会被服务端判定
+  `AUTH_KEY_DUPLICATED` 并永久作废（已实测）。多设备请各自独立登录（各自拥有独立 auth_key），
+  不要共用同一个 session 文件。
+- 纯轮询，不订阅推送；单一账号。
 
 ## License
 
