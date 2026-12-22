@@ -1,21 +1,36 @@
-MIT License
+Attribution-Only License (署名唯一许可) v1.0
 
 Copyright (c) 2026 leluo123
+https://github.com/leluo123
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+任何人被授予无条件、不可撤销的许可，可以：
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+  - 免费使用本软件，包括商业用途；
+  - 复制、修改、合并、发布、分发、再许可及/或销售本软件的副本；
+  - 以任何目的使用本软件，无需支付任何费用，也无需事先取得同意。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+唯一的要求是署名（Attribution）：
+
+  在复制、分发本软件或基于本软件的衍生物时，必须保留本署名声明，
+  注明原作者 "leluo123" 及出处 https://github.com/leluo123/tgdl
+
+本软件按「原样」提供，不含任何明示或暗示的担保，包括但不限于
+对适销性、特定用途适用性及非侵权性的担保。在任何情况下，作者均不对
+因本软件或本软件的使用或其他交易而产生的任何索赔、损害或其他责任
+承担任何责任。
+
+---
+
+This software is released under the Attribution-Only License:
+
+You are free to use, copy, modify, merge, publish, distribute, sublicense
+and/or sell copies of the Software, and to use it for any purpose
+(including commercial), for free and without prior permission.
+
+The only requirement is attribution: in copies or derivative works,
+you must retain this notice and credit the original author
+"leluo123" (https://github.com/leluo123/tgdl).
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE.
