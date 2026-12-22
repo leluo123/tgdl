@@ -104,10 +104,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 ## License
 
-**Attribution-Only（署名唯一）** — 见 [LICENSE](LICENSE)。
+**MIT** — 见 [LICENSE](LICENSE)。
 
-用、改、分发、商用都随便，**唯一要求是保留署名**（原作者 `leluo123`，
-出处 https://github.com/leluo123/tgdl）。软件按「原样」提供，不附带担保。
-
-> 如果你想要一个 GitHub 能自动识别的标准协议：MIT 的效果和这份完全一致
-> （MIT 的唯一实质义务就是保留版权声明 = 署名），只是文本更长。
+MIT 的唯一实质义务就是**保留署名**：在副本 / 衍生作品里保留版权与许可声明
+（版权人 `leluo123`）。其余条文全是「按原样提供、不担保」。
