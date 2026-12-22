@@ -1,0 +1,9 @@
+{
+  "api_id": 4,
+  "api_hash": "014b35b6184100b085b0d0572f9b5103",
+  "session": "/opt/tgdl/session.json",
+  "download_dir": "/opt/tgdl/downloads",
+  "chats": ["me", "-1001234567890"],
+  "proxy": null,
+  "poll_secs": 5
+}

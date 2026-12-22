@@ -1,0 +1,21 @@
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# 会话 / 状态 / 下载内容 —— 都是私人的，千万别提交
+session*.json
+session*.db
+tgdl_state.json
+tgdl_last_ids.json
+tgdl.log
+downloads/
+test-session.db
+test-dl/
+config.json
+*.session
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+.DS_Store

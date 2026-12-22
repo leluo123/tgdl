@@ -1,0 +1,17 @@
+[Unit]
+Description=tgdl - Telegram inbox auto downloader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tgdl
+Environment=TGDL_CONFIG=/opt/tgdl/config.json
+ExecStart=/opt/tgdl/tgdl run
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/tgdl/tgdl.log
+StandardError=append:/opt/tgdl/tgdl.log
+
+[Install]
+WantedBy=multi-user.target
