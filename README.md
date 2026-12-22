@@ -53,8 +53,9 @@ tgdl import <dc> <hex> # 把一对 (dc_id, 256 字节 auth_key) 写进 session �
 }
 ```
 
-`api_id` / `api_hash` 的默认值 4 / `014b…` 是 Telegram 官方 Android 客户端开源代码里公开的那对
-（`BuildVars.java`）；如果 Telegram 报 `API_ID_PUBLISHED_FLOOD`，请换成你自己在 my.telegram.org 申请的。
+`api_id` / `api_hash` 用的是 Telegram Desktop 公开的那对（17349 / `3445…`）；官方 Android 的 4 / `014b…`
+已被列入 published 黑名单（登录相关调用会直接报 `API_ID_PUBLISHED_FLOOD`）。如果这套也被封，
+请换成你自己在 my.telegram.org 申请的 api_id。
 
 ### 部署 A · Linux ARM（Armbian / Ubuntu / Debian）
 
