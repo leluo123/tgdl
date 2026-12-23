@@ -1,6 +1,6 @@
 [package]
 name = "tgdl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [[bin]]
@@ -8,15 +8,18 @@ name = "tgdl"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt", "macros", "time", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "fs", "io-util", "sync"] }
 grammers-client = { version = "0.12", features = ["proxy"] }
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-tl-types = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 simple_logger = "5"
 critical-section = { version = "1", features = ["std"] }
 log = "0.4"
+qrcode = "0.14"
+base64 = "0.22"
 
 [profile.release]
 opt-level = "z"

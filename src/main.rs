@@ -1,10 +1,17 @@
-//! tgdl — Telegram 频道/收藏夹 → 本地自动下载器（Rust 版）
+//! tgdl — MTProto 媒体自动下载器（Rust 版，v0.2）
 //!
 //! 用法:
-//!   tgdl run       轮询 chats 里配置的聊天，把新出现的媒体下载到 download_dir
-//!   tgdl login     只走一遍登录（会写 session 文件）
-//!   tgdl list <chat>  打印最近 10 条消息（调试）
-//!   tgdl whoami    打印当前登录账号
+//!   tgdl run            常驻：轮询 chats，把新出现的媒体下载到 download_dir
+//!   tgdl login-qr [session]  生成二维码，用手机 Telegram 扫码登录（新凭证）
+//!   tgdl login          交互式登录（手机号 + 验证码）
+//!   tgdl list [chat]    打印最近消息（调试）
+//!   tgdl whoami         打印当前登录账号
+//!   tgdl import <dc> <hex>   把 (dc_id, 256字节 auth_key hex) 写进 session
+//!
+//! 特性:
+//!   - 多个文件并行下载（config: max_parallel, 默认 3）
+//!   - 单个大文件分段多线程下载（config: segments, 默认 4；>8MB 才分段）
+//!   - 断点续传（按分段进度 + 文件真实大小）、失败指数退避重试
 //!
 //! 配置文件默认 ./config.json（可用环境变量 TGDL_CONFIG 指定）
 
@@ -12,37 +19,47 @@ use std::collections::HashMap;
 use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use grammers_client::media::Media;
 use grammers_client::message::Message;
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{ConnectionParams, SenderPool};
 use grammers_session::storages::MemorySession;
-use grammers_session::types::DcOption;
+use grammers_session::types::{DcOption, PeerId, PeerRef};
 use grammers_session::{Session as GSession, SessionData};
-use grammers_session::types::{PeerId, PeerRef};
+use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const CHUNK: usize = 512 * 1024;
 const SAVE_EVERY: u64 = 4 * 1024 * 1024;
+/// 小于这个大小的文件不分段（单线程顺序下）
+const SEG_MIN: u64 = 8 * 1024 * 1024;
 
 // ------------------------------- config ------------------------------------ //
 
 fn d_api_id() -> i32 {
-    4
+    17349
 }
 fn d_api_hash() -> String {
-    "014b35b6184100b085b0d0572f9b5103".to_string()
+    "344583e45741c457fe1862106095a5eb".to_string()
 }
 fn d_session() -> String {
-    "session.db".to_string()
+    "session.json".to_string()
 }
 fn d_dir() -> String {
     "downloads".to_string()
 }
 fn d_poll() -> u64 {
     5
+}
+fn d_parallel() -> usize {
+    3
+}
+fn d_segments() -> usize {
+    4
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +78,12 @@ struct Config {
     proxy: Option<String>,
     #[serde(default = "d_poll")]
     poll_secs: u64,
+    /// 同时下载多少个文件（并行）
+    #[serde(default = "d_parallel")]
+    max_parallel: usize,
+    /// 单个大文件切成几段并发下载（多线程）
+    #[serde(default = "d_segments")]
+    segments: usize,
 }
 
 // ------------------------------- state ------------------------------------- //
@@ -75,6 +98,9 @@ struct Rec {
     offset: u64,
     #[serde(default)]
     done: bool,
+    /// 分段下载时每个分段已完成的字节数
+    #[serde(default)]
+    parts: Vec<u64>,
 }
 
 type State = HashMap<String, Rec>;
@@ -217,22 +243,54 @@ fn parse_peer_spec(spec: &str) -> Option<PeerId> {
     None
 }
 
+fn align_up(v: u64, a: u64) -> u64 {
+    if a == 0 {
+        v
+    } else {
+        (v + a - 1) / a * a
+    }
+}
+
+fn b64url(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+fn print_qr(url: &str) {
+    match qrcode::QrCode::new(url.as_bytes()) {
+        Ok(code) => {
+            let img = code
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build();
+            println!("{img}");
+        }
+        Err(e) => println!("(QR 渲染失败: {e})"),
+    }
+}
+
 // ------------------------------- context ----------------------------------- //
 
 struct Ctx {
     client: Client,
-    state: State,
+    state: AsyncMutex<State>,
     state_path: PathBuf,
     download_dir: PathBuf,
+    segments: usize,
 }
 
 impl Ctx {
-    async fn download(&mut self, msg: &Message, chat_key: &str) {
+    async fn download(self: &Arc<Self>, msg: &Message, chat_key: &str) {
         let mid = msg.id();
         let key = format!("{chat_key}:{mid}");
-        if self.state.get(&key).map(|r| r.done).unwrap_or(false) {
-            return;
+
+        {
+            let st = self.state.lock().await;
+            if st.get(&key).map(|r| r.done).unwrap_or(false) {
+                return;
+            }
         }
+
         let media = match msg.media() {
             Some(m) => m,
             None => return,
@@ -244,35 +302,194 @@ impl Ctx {
         let name = sanitize(&raw_name);
         let path = self.download_dir.join(&name);
 
-        // 断点 = 磁盘实际大小
-        let mut have = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        self.state.insert(
-            key.clone(),
-            Rec {
-                name: name.clone(),
+        // 文件已经完整在磁盘上（比如 state 丢了）
+        if size > 0 {
+            if let Ok(md) = std::fs::metadata(&path) {
+                if md.len() >= size {
+                    let mut st = self.state.lock().await;
+                    st.insert(
+                        key.clone(),
+                        Rec { name: name.clone(), size, offset: size, done: true, parts: vec![] },
+                    );
+                    save_state(&self.state_path, &st);
+                    log::info!("已完成跳过 #{mid} {name}");
+                    return;
+                }
+            }
+        }
+
+        log::info!("发现文件 #{mid} -> {name} ({size} bytes)");
+
+        if size == 0 {
+            // 大小未知（少见），走旧的单流追加逻辑
+            self.download_stream(&media, mid, &name, &key, &path).await;
+            return;
+        }
+
+        // 分段数：> SEG_MIN(8MB) 才分段
+        let want = ((size + SEG_MIN - 1) / SEG_MIN).max(1);
+        let n = want.min(self.segments.max(1) as u64).max(1);
+        let seg_size = align_up((size + n - 1) / n, CHUNK as u64);
+
+        self.download_segmented(&media, mid, &name, &key, size, &path, seg_size)
+            .await;
+    }
+
+    /// 多线程分段下载（可续传）
+    async fn download_segmented(
+        self: &Arc<Self>,
+        media: &Media,
+        mid: i32,
+        name: &str,
+        key: &str,
+        size: u64,
+        path: &Path,
+        seg_size: u64,
+    ) {
+        let n = ((size + seg_size - 1) / seg_size).max(1) as usize;
+
+        // 初始化 state 里的 parts
+        let have_total: u64 = {
+            let mut st = self.state.lock().await;
+            let rec = st.entry(key.to_string()).or_insert_with(|| Rec {
+                name: name.to_string(),
                 size,
-                offset: have,
+                offset: 0,
                 done: false,
-            },
-        );
-        if size > 0 && have >= size {
-            if let Some(r) = self.state.get_mut(&key) {
+                parts: vec![0; n],
+            });
+            if rec.size != size {
+                rec.size = size;
+                rec.parts = vec![0; n];
+                rec.offset = 0;
+            }
+            if rec.parts.len() != n {
+                rec.parts.resize(n, 0);
+            }
+            // 兼容旧版单流 state（有 offset 没有 parts）
+            if rec.parts.iter().all(|x| *x == 0) && rec.offset > 0 {
+                rec.parts[0] = rec.offset.min(seg_size);
+            }
+            rec.name = name.to_string();
+            rec.done = false;
+            rec.offset = rec.parts.iter().sum();
+            let total = rec.offset;
+            save_state(&self.state_path, &st);
+            total
+        };
+
+        if have_total >= size {
+            let mut st = self.state.lock().await;
+            if let Some(r) = st.get_mut(key) {
                 r.done = true;
             }
-            save_state(&self.state_path, &self.state);
+            save_state(&self.state_path, &st);
             log::info!("已完成跳过 #{mid} {name}");
             return;
         }
 
+        // 预分配目标文件
+        match tokio::fs::OpenOptions::new().write(true).create(true).open(path).await {
+            Ok(f) => {
+                let _ = f.set_len(size).await;
+            }
+            Err(e) => {
+                log::error!("打不开文件 {path:?}: {e}");
+                return;
+            }
+        }
+
         log::info!(
-            "开始/续传 #{mid} -> {name} (offset={have}/{size})"
+            "开始/续传 #{mid} -> {name} (offset={have_total}/{size}, segments={n}, seg_size={seg_size})"
         );
+
+        let mut backoff = 2u64;
+        loop {
+            let mut handles = Vec::new();
+            for i in 0..n {
+                let seg_start = i as u64 * seg_size;
+                if seg_start >= size {
+                    break;
+                }
+                let seg_len = seg_size.min(size - seg_start);
+                let done_i = {
+                    let st = self.state.lock().await;
+                    st.get(key).and_then(|r| r.parts.get(i).copied()).unwrap_or(0)
+                };
+                if done_i >= seg_len {
+                    continue;
+                }
+                let ctx = self.clone();
+                let media = media.clone();
+                let path2 = path.to_path_buf();
+                let key2 = key.to_string();
+                handles.push(tokio::spawn(async move {
+                    segment_worker(ctx, media, path2, key2, i, size, seg_size).await;
+                }));
+            }
+            if handles.is_empty() {
+                break;
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+
+            let total: u64 = {
+                let st = self.state.lock().await;
+                st.get(key)
+                    .map(|r| r.parts.iter().sum::<u64>().max(r.offset))
+                    .unwrap_or(0)
+            };
+            if total >= size {
+                break;
+            }
+            log::warn!("#{mid} 还没下完（{total}/{size}），{backoff}s 后重试");
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(120);
+        }
+
+        let mut st = self.state.lock().await;
+        if let Some(r) = st.get_mut(key) {
+            r.done = true;
+            r.size = size;
+            r.offset = size;
+            r.parts = Vec::new();
+        }
+        save_state(&self.state_path, &st);
+        log::info!("完成 #{mid} {name} ({size} bytes)");
+    }
+
+    /// 大小未知时的单流追加（旧逻辑）
+    async fn download_stream(
+        self: &Arc<Self>,
+        media: &Media,
+        mid: i32,
+        name: &str,
+        key: &str,
+        path: &Path,
+    ) {
+        let mut have = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        {
+            let mut st = self.state.lock().await;
+            st.insert(
+                key.to_string(),
+                Rec {
+                    name: name.to_string(),
+                    size: 0,
+                    offset: have,
+                    done: false,
+                    parts: vec![],
+                },
+            );
+            save_state(&self.state_path, &st);
+        }
+        log::info!("开始/续传（大小未知） #{mid} -> {name} (offset={have})");
 
         let mut backoff = 2u64;
         loop {
             let mut it = self
                 .client
-                .iter_download(&media)
+                .iter_download(media)
                 .chunk_size(CHUNK as i32)
                 .skip_chunks((have / CHUNK as u64) as i32);
             let mut skip_first = (have % CHUNK as u64) as usize;
@@ -281,7 +498,7 @@ impl Ctx {
             let mut file = match tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&path)
+                .open(path)
                 .await
             {
                 Ok(f) => f,
@@ -319,10 +536,11 @@ impl Ctx {
                         written += buf.len() as u64;
                         if written - saved_at >= SAVE_EVERY {
                             saved_at = written;
-                            if let Some(r) = self.state.get_mut(&key) {
+                            let mut st = self.state.lock().await;
+                            if let Some(r) = st.get_mut(key) {
                                 r.offset = written;
                             }
-                            save_state(&self.state_path, &self.state);
+                            save_state(&self.state_path, &st);
                         }
                     }
                     Ok(None) => break,
@@ -335,30 +553,156 @@ impl Ctx {
             let _ = file.flush().await;
 
             if let Some(err) = err {
-                have = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                have = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                 log::warn!("下载中断 #{mid}: {err}；{backoff}s 后从 {have} 继续");
-                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
                 backoff = (backoff * 2).min(120);
                 continue;
             }
 
             have = written;
-            if let Some(r) = self.state.get_mut(&key) {
+            let mut st = self.state.lock().await;
+            if let Some(r) = st.get_mut(key) {
+                r.done = true;
                 r.offset = written;
             }
-            if size == 0 || written >= size {
-                if let Some(r) = self.state.get_mut(&key) {
-                    r.done = true;
-                }
-                save_state(&self.state_path, &self.state);
-                log::info!("完成 #{mid} {name} ({written} bytes)");
+            save_state(&self.state_path, &st);
+            log::info!("完成 #{mid} {name} ({written} bytes)");
+            return;
+        }
+    }
+}
+
+/// 单段下载 worker：负责 [idx*seg_size, min(size, (idx+1)*seg_size))
+async fn segment_worker(
+    ctx: Arc<Ctx>,
+    media: Media,
+    path: PathBuf,
+    key: String,
+    idx: usize,
+    size: u64,
+    seg_size: u64,
+) {
+    let seg_start = idx as u64 * seg_size;
+    if seg_start >= size {
+        return;
+    }
+    let seg_len = seg_size.min(size - seg_start);
+    let mut backoff = 2u64;
+
+    loop {
+        let have = {
+            let st = ctx.state.lock().await;
+            st.get(&key).and_then(|r| r.parts.get(idx).copied()).unwrap_or(0)
+        };
+        if have >= seg_len {
+            return;
+        }
+        let from = seg_start + have;
+
+        let mut it = ctx
+            .client
+            .iter_download(&media)
+            .chunk_size(CHUNK as i32)
+            .skip_chunks((from / CHUNK as u64) as i32);
+        let mut skip_first = (from % CHUNK as u64) as usize;
+        let mut first = true;
+
+        let mut file = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(&path)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                log::error!("段 {idx} 打不开文件 {path:?}: {e}");
                 return;
             }
-            // 服务器提前结束但没报错：当作中断，重来一轮
-            log::warn!("#{mid} 没下完（{written}/{size}），重试");
-            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-            backoff = (backoff * 2).min(120);
+        };
+        if let Err(e) = file.seek(std::io::SeekFrom::Start(from)).await {
+            log::error!("段 {idx} seek 失败: {e}");
+            return;
         }
+
+        let mut got: u64 = 0;
+        let mut saved: u64 = 0;
+        let mut err: Option<String> = None;
+
+        loop {
+            match it.next().await {
+                Ok(Some(mut buf)) => {
+                    if first {
+                        first = false;
+                        if skip_first > 0 {
+                            if buf.len() >= skip_first {
+                                buf.drain(..skip_first);
+                            } else {
+                                buf.clear();
+                            }
+                            skip_first = 0;
+                        }
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let remain = seg_len - got;
+                    if (buf.len() as u64) > remain {
+                        buf.truncate(remain as usize);
+                    }
+                    if let Err(e) = file.write_all(&buf).await {
+                        err = Some(format!("写入失败: {e}"));
+                        break;
+                    }
+                    got += buf.len() as u64;
+                    if got - saved >= SAVE_EVERY {
+                        saved = got;
+                        let mut st = ctx.state.lock().await;
+                        if let Some(r) = st.get_mut(&key) {
+                            if r.parts.len() > idx {
+                                r.parts[idx] = have + got;
+                                r.offset = r.parts.iter().sum();
+                            }
+                        }
+                        save_state(&ctx.state_path, &st);
+                    }
+                    if got >= seg_len {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(format!("{e}"));
+                    break;
+                }
+            }
+        }
+        let _ = file.flush().await;
+
+        {
+            let mut st = ctx.state.lock().await;
+            if let Some(r) = st.get_mut(&key) {
+                if r.parts.len() > idx {
+                    r.parts[idx] = have + got;
+                    r.offset = r.parts.iter().sum();
+                }
+            }
+            save_state(&ctx.state_path, &st);
+        }
+
+        if have + got >= seg_len {
+            return;
+        }
+        if let Some(e) = err {
+            log::warn!("段 {idx} 中断: {e}；{backoff}s 后重试");
+        } else {
+            log::warn!(
+                "段 {idx} 提前结束（{}/{seg_len}），{backoff}s 后重试",
+                have + got
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(120);
     }
 }
 
@@ -382,8 +726,8 @@ async fn ensure_login(client: &Client, cfg: &Config) -> Result<(), Box<dyn std::
     if client.is_authorized().await? {
         return Ok(());
     }
-    println!("未登录，开始登录流程。");
-    let phone = prompt("手机号（国际格式，例如 +8613800000000）：");
+    println!("未登录，开始登录流程（也可以 Ctrl-C 改用 tgdl login-qr 扫码登录）。");
+    let phone = prompt("手机号（国际格式，例如 +861****0000）：");
     let token = client.request_login_code(&phone, &cfg.api_hash).await?;
     let code = prompt("Telegram 发来的验证码：");
     match client.sign_in(&token, &code).await {
@@ -395,6 +739,82 @@ async fn ensure_login(client: &Client, cfg: &Config) -> Result<(), Box<dyn std::
         Err(e) => return Err(Box::new(e)),
     }
     println!("登录成功。");
+    Ok(())
+}
+
+/// 二维码登录：exportLoginToken → 显示 QR → 轮询直到成功 / 迁移 DC → importLoginToken
+async fn cmd_qr_login(
+    client: &Client,
+    cfg: &Config,
+    session: &MemorySession,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if client.is_authorized().await? {
+        println!("当前 session 已经登录，无需扫码（{}）。", cfg.session);
+        return Ok(());
+    }
+
+    println!("请求登录二维码…");
+    let mut last_url = String::new();
+    let start = std::time::Instant::now();
+
+    loop {
+        if start.elapsed().as_secs() > 300 {
+            println!("二维码超时（300s），请重新运行。");
+            return Ok(());
+        }
+
+        let req = tl::functions::auth::ExportLoginToken {
+            api_id: cfg.api_id,
+            api_hash: cfg.api_hash.clone(),
+            except_ids: vec![],
+        };
+        let res = match client.invoke(&req).await {
+            Ok(r) => r,
+            Err(e) => {
+                println!("exportLoginToken 失败: {e}");
+                return Err(Box::new(e));
+            }
+        };
+
+        match res {
+            tl::enums::auth::LoginToken::Token(t) => {
+                let url = format!("tg://login?token={}", b64url(&t.token));
+                if url != last_url {
+                    last_url = url.clone();
+                    println!("\n用手机 Telegram 扫码（设置 → 设备 → 扫描二维码）：\n");
+                    print_qr(&url);
+                    println!("或手动打开链接: {url}\n");
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            tl::enums::auth::LoginToken::Success(_) => {
+                println!("\n扫码登录成功 ✔");
+                break;
+            }
+            tl::enums::auth::LoginToken::MigrateTo(m) => {
+                println!("账号属于 DC {}，迁移登录…", m.dc_id);
+                GSession::set_home_dc_id(session, m.dc_id).await?;
+                let imp = tl::functions::auth::ImportLoginToken { token: m.token };
+                match client.invoke(&imp).await {
+                    Ok(tl::enums::auth::LoginToken::Success(_)) => {
+                        println!("\n扫码登录成功 ✔");
+                        break;
+                    }
+                    Ok(_) => {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                    Err(e) => {
+                        println!("importLoginToken 失败: {e}");
+                        return Err(Box::new(e));
+                    }
+                }
+            }
+        }
+    }
+
+    save_session_file(Path::new(&cfg.session), session);
+    println!("已保存 session 到 {}", cfg.session);
+    cmd_whoami(client).await?;
     Ok(())
 }
 
@@ -439,7 +859,6 @@ async fn resolve_chats(
     Ok(out)
 }
 
-
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
     if s.len() % 2 != 0 {
@@ -451,7 +870,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// 把一对 (dc_id, auth_key hex) 写进 grammers 的 session 里（等价于「已登录」）。
+/// 把一对 (dc_id, auth_key hex) 写进 session（等价于「已登录」）。
 async fn cmd_import(
     cfg: &Config,
     session: &MemorySession,
@@ -519,7 +938,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("run");
 
     let cfg_path = std::env::var("TGDL_CONFIG").unwrap_or_else(|_| "config.json".to_string());
-    let cfg: Config = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+    let mut cfg: Config = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+
+    // login-qr 可带一个 session 路径（生成新凭证用，不动原来的 session）
+    if cmd == "login-qr" || cmd == "qr" {
+        if let Some(p) = args.get(2) {
+            cfg.session = p.clone();
+        }
+    }
 
     let (client, session) = connect(&cfg).await?;
 
@@ -528,6 +954,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ensure_login(&client, &cfg).await?;
             save_session_file(Path::new(&cfg.session), &session);
             cmd_whoami(&client).await?;
+        }
+        "login-qr" | "qr" => {
+            cmd_qr_login(&client, &cfg, &session).await?;
         }
         "whoami" => {
             cmd_whoami(&client).await?;
@@ -554,10 +983,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cfg.chats.clone()
             };
             let chats = resolve_chats(&client, &chat_specs).await?;
-            for (p, k) in &chats {
+            for (_p, k) in &chats {
                 log::info!("监听 chat peer={k}");
             }
-            let _ = &chats.first().map(|(p, _)| p.clone());
 
             let base = Path::new(&cfg.session).parent().unwrap_or(Path::new(".")).to_path_buf();
             let state_path = base.join("tgdl_state.json");
@@ -568,12 +996,17 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let state: State = load_json(&state_path);
             let mut last_ids: LastIds = load_json(&last_path);
 
-            let mut ctx = Ctx {
+            let ctx = Arc::new(Ctx {
                 client: client.clone(),
-                state,
+                state: AsyncMutex::new(state),
                 state_path: state_path.clone(),
                 download_dir: dl_dir,
-            };
+                segments: cfg.segments,
+            });
+            let sem = Arc::new(Semaphore::new(cfg.max_parallel.max(1)));
+            let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+            log::info!("并行下载数={} 每文件分段={}", cfg.max_parallel.max(1), cfg.segments);
 
             // 首次见到这个 chat：把水位线设到当前最新，免得把历史全下回来
             for (peer, key) in &chats {
@@ -604,20 +1037,33 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         if mid > cur_last {
                             if m.media().is_some() {
                                 log::info!("发现新消息 #{mid} → {key}");
+                                let ctx2 = ctx.clone();
+                                let sem2 = sem.clone();
+                                let m2 = m.clone();
+                                let k2 = key.clone();
+                                handles.push(tokio::spawn(async move {
+                                    let _permit = match sem2.acquire().await {
+                                        Ok(p) => p,
+                                        Err(_) => return,
+                                    };
+                                    ctx2.download(&m2, &k2).await;
+                                }));
                             }
-                            ctx.download(m, key).await;
                         }
                         max_id = max_id.max(mid);
                     }
                     last_ids.insert(key.clone(), max_id);
                 }
+                handles.retain(|h| !h.is_finished());
                 save_last(&last_path, &last_ids);
                 save_session_file(Path::new(&cfg.session), &session);
                 tokio::time::sleep(std::time::Duration::from_secs(cfg.poll_secs)).await;
             }
         }
         other => {
-            println!("未知命令: {other}\n用法: tgdl [run|login|list <chat>|whoami]");
+            println!(
+                "未知命令: {other}\n用法: tgdl [run|login-qr [session]|login|list <chat>|whoami|import <dc> <hex>]"
+            );
         }
     }
 

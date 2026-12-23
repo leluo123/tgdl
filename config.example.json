@@ -1,6 +1,6 @@
 {
-  "api_id": 17349,
-  "api_hash": "344583e45741c457fe1862106095a5eb",
+  "api_id": 2040,
+  "api_hash": "b18441a1ff607e10a989891a5462e627",
   "session": "/opt/tgdl/session.json",
   "download_dir": "/opt/tgdl/downloads",
   "chats": [
@@ -8,5 +8,7 @@
     "-1001234567890"
   ],
   "proxy": null,
-  "poll_secs": 5
+  "poll_secs": 5,
+  "max_parallel": 3,
+  "segments": 4
 }
